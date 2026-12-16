@@ -1,0 +1,41 @@
+{
+  "findawebguy/3-2-1-compact": {
+    "revision": "2648dc5ccfc423f7b1cf896de9801d15c52ac2d3",
+    "files": {
+      "heads/embeddinggemma-2/head.onnx": "53c3f85ae45a82b940f70caac51f973e041479615e65befeb9a6371328f954c8"
+    }
+  },
+  "findawebguy/3-2-1-compact-nomic-embed-text-v1.5": {
+    "revision": "473a313540768661963e2828afd2f208bf4f53bf",
+    "files": {
+      "head.json": "afd8285ea108a1fd9099b04c4b05ad7ae055b409f72ee14cd261e973e0ede65e",
+      "head.onnx": "190306014c206d953ac1f732396de10db6d797b7606bf4ce97466594d0c640ad"
+    }
+  },
+  "findawebguy/3-2-1-compact-qwen3-embedding-0.6b": {
+    "revision": "21209964e48ce43b79239fd9513671af763a3460",
+    "files": {
+      "head.json": "5d9d7cb875421b3c2aa677d9b48f394fa4470eab7a32072ddf9bac8dd838c1b3",
+      "head.onnx": "81f3d12a526c3177671dc6705a6a1166799784cd0c7d1c8ca9f65f877583c6e7"
+    }
+  },
+  "findawebguy/3-2-1-compact-bge-m3": {
+    "revision": "9576aa94911e0ee2105710d93f3c221680d5c2d0",
+    "files": {
+      "head.json": "86c2ed10958d71b046493092342d7e5dbce9a46c60be0a36e185f7eb561755cd",
+      "head.onnx": "e459f49a514b7602393464ee73fb0c86c142f4312e0262e94ea4ae8e4ea5b053"
+    }
+  },
+  "onnx-community/embeddinggemma-2-ONNX": {
+    "revision": "daa72c51243991dfcaf9f9137d2c573d8f7790c0",
+    "files": {
+      "onnx/model.onnx": "bc47de15f81208a5c99e5ab10f746d5e33b51ea228b7dc0bef9c133a94f1c1c3",
+      "onnx/model.onnx_data": "9fd452bfc6916e5a92f080f8dada35598ca4512b21c65897d4c5974d5f9630a2",
+      "onnx/model_fp16.onnx": "a49e227d7e0e5f4ee606d79879d084264366367bc6318f344ab179e35d4fd6a4",
+      "onnx/model_fp16.onnx_data": "b9dbe09415d77c8686ba6e216a244086f4ada1608238c13f2bfaa587ba627207",
+      "onnx/model_quantized.onnx": "d06edd601f851c633a2519304cbeb8dc6170d7ceb61b436625c17fb9b6e74953",
+      "onnx/model_quantized.onnx_data": "278a7ff1248c3618e4bd11a607fc54f7bdc7778854230f3956d3f86bd9db4f3b",
+      "tokenizer.json": "4d777ef5bdc1aa36227abdfb77c3e49e7b9c892d16e1b6bda41c393504828be4"
+    }
+  }
+}

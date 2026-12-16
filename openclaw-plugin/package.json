@@ -1,0 +1,37 @@
+{
+  "name": "openclaw-compact-321",
+  "version": "2.3.2",
+  "description": "Context compaction for OpenClaw with no language model at runtime: 3-2-1-compact ContextEngine plugin and recall_turns tool, in-process.",
+  "license": "Apache-2.0",
+  "homepage": "https://huggingface.co/findawebguy/3-2-1-compact",
+  "keywords": [
+    "openclaw",
+    "context-engine",
+    "compaction",
+    "embeddings"
+  ],
+  "type": "module",
+  "files": [
+    "index.js",
+    "openclaw.plugin.json",
+    "lib/",
+    "README.md",
+    "LICENSE"
+  ],
+  "openclaw": {
+    "extensions": [
+      "./index.js"
+    ],
+    "compat": {
+      "pluginApi": ">=2026.12.1",
+      "minGatewayVersion": "2026.12.1"
+    },
+    "build": {
+      "openclawVersion": "2026.12.10"
+    }
+  },
+  "dependencies": {
+    "onnxruntime-node": "^1.31.1",
+    "tokenizers": "^0.23.2"
+  }
+}

@@ -1,0 +1,163 @@
+{
+  "id": "compact-321",
+  "name": "3-2-1 Compact Context Engine",
+  "description": "Owns session compaction with 3-2-1-compact (embeddinggemma-2 + trained turn head, in-process; no service needed) and exposes the recall_turns tool.",
+  "version": "2.3.2",
+  "kind": "context-engine",
+  "contextEngineIds": [
+    "compact-321"
+  ],
+  "activation": {
+    "onStartup": true
+  },
+  "contracts": {
+    "tools": [
+      "recall_turns"
+    ]
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "sidecarUrl": {
+        "type": "string",
+        "default": "",
+        "description": "Leave empty (default) to run 3-2-1-compact inside OpenClaw. Set to the base URL of a 3-2-1-compact HTTP sidecar to use that instead (the 1.x mode)."
+      },
+      "embedder": {
+        "type": "string",
+        "default": "auto",
+        "description": "In-process mode: where turn embeddings (embeddinggemma-2) come from. \"auto\" (default): a server listed in embedServers that already has embeddinggemma-2 loaded (checked by fingerprint), else ONNX on the CPU inside OpenClaw (about 1.1 GB, downloaded once from a pinned Hugging Face revision and checked by SHA-256). Or \"onnx:cpu\", \"onnx:cpu:int8\", or the URL of an OpenAI-compatible embeddings server (session text is sent there)."
+      },
+      "embedModel": {
+        "type": "string",
+        "description": "Model name to request when embedder is a URL (e.g. \"embeddinggemma-2\" on llama-swap)."
+      },
+      "embedServers": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Servers \"auto\" may use: an embeddinggemma-2 already loaded there and matching the head's fingerprint. Nothing is probed unless listed here (or in COMPACT321_EMBED_SERVERS); with no server listed, \"auto\" embeds with ONNX on the CPU. Every turn of every managed session is sent to the server used, so list only servers you trust."
+      },
+      "head": {
+        "type": "string",
+        "description": "The trained head: a path to head.onnx (or a folder with head.onnx + head.json), or a head name. Default: the embeddinggemma-2 head."
+      },
+      "threads": {
+        "type": "integer",
+        "minimum": 0,
+        "default": 4,
+        "description": "CPU threads for the in-process ONNX embedder (0 = all cores)."
+      },
+      "maxSessions": {
+        "type": "integer",
+        "minimum": 1,
+        "default": 64,
+        "description": "Sessions held in memory (least recently used dropped first, compacted ones last)."
+      },
+      "maxMemoryMB": {
+        "type": "integer",
+        "minimum": 0,
+        "default": 512,
+        "description": "In-process mode: about how much memory the sessions held may use (text and vectors); least recently used sessions are dropped first beyond it (0 = no limit, only maxSessions)."
+      },
+      "token": {
+        "type": "string",
+        "description": "Bearer token for sidecar POST requests. Prefer setting via env var (tokenEnvVar) instead of committing to config."
+      },
+      "tokenEnvVar": {
+        "type": "string",
+        "description": "Environment variable holding the sidecar Bearer token when token is omitted from config.",
+        "default": "COMPACT_321_TOKEN"
+      },
+      "agents": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Optional allowlist of agent IDs managed by 3-2-1-compact (e.g. [\"test-agent\"]). When omitted or empty, applies to all agents; unlisted agents pass through assemble() and delegate compact() to OpenClaw's built-in compaction."
+      },
+      "keepRecentTokens": {
+        "type": "integer",
+        "minimum": 0,
+        "default": 8000,
+        "description": "Approximate token budget of recent verbatim turns to keep after the compaction boundary."
+      },
+      "compactInternalRuns": {
+        "type": "boolean",
+        "default": true,
+        "description": "Give OpenClaw's internal runs (pre-compaction memory flush, dreaming) the compacted view when their messages carry a session this plugin has compacted (matched by roles, tool-call ids and user/assistant text). Without it they send the whole history and overflow."
+      },
+      "persistState": {
+        "type": "boolean",
+        "default": true,
+        "description": "Keep each session's last compaction (summary, boundary, a fingerprint of the compacted messages) on disk, so a gateway restart does not make the next turn send the whole history. Files are mode 600 and hold summary text."
+      },
+      "stateDir": {
+        "type": "string",
+        "default": "",
+        "description": "Folder for persistState files. Empty: $OPENCLAW_STATE_DIR/compact-321-state, else ~/.openclaw/compact-321-state."
+      },
+      "summaryMaxTokens": {
+        "type": "integer",
+        "minimum": 0,
+        "default": 0,
+        "description": "Cap on the summary part of a compaction, in tokens (0 = no cap). Over the cap, the lowest-value kept turns move to the Omitted list (still fetchable with recall_turns), then the rest are shortened."
+      },
+      "focus": {
+        "type": "integer",
+        "minimum": 1,
+        "default": 3,
+        "description": "Sidecar focus parameter passed to POST /compact."
+      },
+      "embedTimeoutMs": {
+        "type": "integer",
+        "minimum": 500,
+        "default": 10000,
+        "description": "Timeout (ms) for fire-and-forget POST /embed-turn calls."
+      },
+      "compactTimeoutMs": {
+        "type": "integer",
+        "minimum": 1000,
+        "default": 60000,
+        "description": "Timeout (ms) for POST /compact calls (covers cold embedding of an entire session)."
+      },
+      "assembleTimeoutMs": {
+        "type": "integer",
+        "minimum": 200,
+        "default": 2000,
+        "description": "Timeout (ms) for POST /assemble calls."
+      },
+      "recallTimeoutMs": {
+        "type": "integer",
+        "minimum": 500,
+        "default": 5000,
+        "description": "Timeout (ms) for POST /recall tool calls."
+      },
+      "maxRecallChars": {
+        "type": "integer",
+        "minimum": 500,
+        "default": 40000,
+        "description": "Maximum character length returned by the recall_turns tool (the sidecar returns at most 40,000 per call)."
+      },
+      "requestCompactionAt": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1,
+        "default": 0.9,
+        "description": "OpenClaw >= 2026.12.5: ask the host to compact at the next safe tool boundary once the next request reaches this share of the budget (context window minus compaction reserve). 0 turns it off (compaction then happens only on a real overflow)."
+      },
+      "fallbackToRuntimeCompaction": {
+        "type": "boolean",
+        "default": true,
+        "description": "When true, delegate compact() to OpenClaw's built-in compaction if the sidecar is unreachable or fails."
+      },
+      "compactInFlight": {
+        "type": "boolean",
+        "default": false,
+        "description": "Opt-in: when true, compact() reads the live transcript (5 s timeout), normalises and appends trimmed in-flight turn messages to the assemble cache for POST /compact without modifying the assemble/commitTurn cache."
+      }
+    }
+  }
+}
