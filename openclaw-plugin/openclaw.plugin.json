@@ -2,7 +2,7 @@
   "id": "compact-321",
   "name": "3-2-1 Compact Context Engine",
   "description": "Owns session compaction with 3-2-1-compact (embeddinggemma-2 + trained turn head, in-process; no service needed) and exposes the recall_turns tool.",
-  "version": "2.3.2",
+  "version": "2.4.5",
   "kind": "context-engine",
   "contextEngineIds": [
     "compact-321"
@@ -157,6 +157,34 @@
         "type": "boolean",
         "default": false,
         "description": "Opt-in: when true, compact() reads the live transcript (5 s timeout), normalises and appends trimmed in-flight turn messages to the assemble cache for POST /compact without modifying the assemble/commitTurn cache."
+      },
+      "autoSizeSmallWindows": {
+        "type": "boolean",
+        "default": false,
+        "description": "Experimental. Size each compaction on small windows from an inferred fixed prompt overhead. The inference can be far off in tool-heavy sessions; prefer agentOverrides."
+      },
+      "agentOverrides": {
+        "type": "object",
+        "description": "Per-agent values that replace keepRecentTokens, requestCompactionAt and summaryMaxTokens for that agent, e.g. {\"content-creator\": {\"keepRecentTokens\": 2000}}. Agents not listed use the plugin-wide values.",
+        "additionalProperties": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "keepRecentTokens": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "requestCompactionAt": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "summaryMaxTokens": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
       }
     }
   }

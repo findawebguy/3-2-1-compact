@@ -26,6 +26,11 @@ export const DEFAULTS = {
   recallTimeoutMs: 5000,
   maxRecallChars: 40000,
   requestCompactionAt: 0.9,
+  // per-agent values for keepRecentTokens, requestCompactionAt and summaryMaxTokens, e.g. for an agent on a small window
+  agentOverrides: {},
+  // experimental, off: size compactions on small windows from an inferred prompt overhead; the inference can be
+  // far off in tool-heavy sessions, so prefer agentOverrides
+  autoSizeSmallWindows: false,
   fallbackToRuntimeCompaction: true,
   compactInFlight: false,
 };
@@ -105,6 +110,8 @@ export function resolveConfig(pluginConfig = {}, env = process.env) {
     recallTimeoutMs: positiveInt(raw.recallTimeoutMs, DEFAULTS.recallTimeoutMs),
     maxRecallChars: positiveInt(raw.maxRecallChars, DEFAULTS.maxRecallChars),
     requestCompactionAt: shareOf(raw.requestCompactionAt, DEFAULTS.requestCompactionAt),
+    agentOverrides: resolveOverrides(raw.agentOverrides),
+    autoSizeSmallWindows: raw.autoSizeSmallWindows === true,
     fallbackToRuntimeCompaction:
       typeof raw.fallbackToRuntimeCompaction === "boolean"
         ? raw.fallbackToRuntimeCompaction
@@ -113,6 +120,32 @@ export function resolveConfig(pluginConfig = {}, env = process.env) {
       typeof raw.compactInFlight === "boolean"
         ? raw.compactInFlight
         : DEFAULTS.compactInFlight,
+  };
+}
+
+// agentOverrides: { "<agentId>": { keepRecentTokens?, requestCompactionAt?, summaryMaxTokens? } }; invalid values are dropped
+function resolveOverrides(raw) {
+  const out = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const [agent, o] of Object.entries(raw)) {
+    if (!agent.trim() || !o || typeof o !== "object" || Array.isArray(o)) continue;
+    const v = {};
+    if (Number.isInteger(o.keepRecentTokens) && o.keepRecentTokens >= 0) v.keepRecentTokens = o.keepRecentTokens;
+    if (Number.isInteger(o.summaryMaxTokens) && o.summaryMaxTokens >= 0) v.summaryMaxTokens = o.summaryMaxTokens;
+    const share = shareOf(o.requestCompactionAt, undefined);
+    if (share !== undefined) v.requestCompactionAt = share;
+    if (Object.keys(v).length) out[agent.trim()] = v;
+  }
+  return out;
+}
+
+/** The compaction settings for one agent: its agentOverrides entry over the plugin-wide values. */
+export function settingsFor(cfg, agentId) {
+  const o = (agentId && cfg.agentOverrides?.[agentId]) || {};
+  return {
+    keepRecentTokens: o.keepRecentTokens ?? cfg.keepRecentTokens,
+    requestCompactionAt: o.requestCompactionAt ?? cfg.requestCompactionAt,
+    summaryMaxTokens: o.summaryMaxTokens ?? cfg.summaryMaxTokens,
   };
 }
 

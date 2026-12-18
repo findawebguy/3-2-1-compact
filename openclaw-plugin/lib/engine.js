@@ -1,5 +1,5 @@
 import { messagesFingerprint, looseFingerprint } from "./state-store.js";
-import { extractAgentId, isInternalSystemSession } from "./config.js";
+import { extractAgentId, isInternalSystemSession, settingsFor } from "./config.js";
 import { isExcludedTranscriptArtifact } from "./transcript.js";
 
 const MAX_CACHED_SESSIONS = 64;
@@ -378,6 +378,15 @@ export function compactStatsLine(sessionId, sessionKey, ms, nMessages, st, extra
     parts.push(`prompt_overhead=${extra.overhead}`);
     if (Number.isInteger(extra?.tokensAfter)) parts.push(`prompt_after_est=${extra.tokensAfter + extra.overhead}`);
   }
+  if (Number.isInteger(extra?.sizingOverhead)) {
+    // the robust value sizing and the no-room guard act on (lowest recent reading); the single last reading above
+    // can include a turn's tool results and then overstates the prompt after compaction
+    parts.push(`sizing_overhead=${extra.sizingOverhead}`);
+    if (Number.isInteger(extra?.tokensAfter)) {
+      parts.push(`prompt_after_est_sizing=${extra.tokensAfter + extra.sizingOverhead}`);
+    }
+  }
+  if (Number.isInteger(extra?.hostBudget)) parts.push(`host_history_budget=${extra.hostBudget}`);
   return parts.join(" ");
 }
 
@@ -585,6 +594,10 @@ export function createCompact321Engine({
   // the host's provider count minus that estimate is the part of the prompt the plugin does not see (system
   // prompt, tool definitions). Logged only; nothing decides on it.
   const lastEstimate = new Map();
+  // results of the passthrough path: their estimate is the rough character count of a view whose tool payloads
+  // it can overstate about twofold, so overhead readings paired with it run low; such an estimate is not used
+  // for readings
+  const roughViews = new WeakSet();
   // sessions whose stored compaction was already looked up in this process (found or not)
   const restoreChecked = new Set();
 
@@ -628,6 +641,68 @@ export function createCompact321Engine({
     );
   }
   const promptOverhead = new Map();
+  // Map<sessionId, {n, min}>: how many overhead readings the session has had and the lowest one. One reading
+  // (provider count minus the plugin's last estimate) can pair a mid-turn provider count, which includes that
+  // turn's tool results, with a turn-start estimate, so single readings run far too high. Sizing uses the lowest
+  // reading of the session (since the last restart); readings against a passthrough view's rough estimate are not
+  // taken (they run low), so one reading is enough; a sliding window of recent readings would lose the one
+  // accurate reading in a long single-turn tool loop. A reading at or above window - reserve is not used.
+  const overheadSamples = new Map();
+  const warnedOverheadBand = new Set();
+  function addOverheadSample(sessionId, v) {
+    const prev = overheadSamples.get(sessionId);
+    remember(overheadSamples, sessionId, { n: (prev?.n ?? 0) + 1, min: Math.min(prev?.min ?? Infinity, v) });
+  }
+  function sizingOverhead(sessionId, window, reserve) {
+    const s = overheadSamples.get(sessionId);
+    if (!s || s.n < 1) return undefined;
+    const v = s.min;
+    if (v >= Math.max(0, window - reserve)) {
+      warnOnce(warnedOverheadBand, sessionId,
+        `overhead reading not used session=${sessionId} overhead=${v} window=${window} reserve=${reserve}: ` +
+          `not below the usable window; configured sizes kept`);
+      return undefined;
+    }
+    return v;
+  }
+  // Map<sessionId, {window, reserve, limit, agentId}> from the host's last budget, so compact() can size the
+  // summary and the kept tail to the room the fixed prompt overhead leaves.
+  const sessionCtx = new Map();
+  const hostHistoryBudget = new Map();
+  // Map<sessionId, prompt tokens>: a compaction left the prompt at or above the limit (the fixed overhead leaves
+  // too little room); no new request until the prompt has grown by NO_ROOM_GROWTH past this value.
+  const settledAt = new Map();
+  const warnedNoRoom = new Set();
+  const warnedOverhead = new Set();
+  const growthStep = (window, reserve) => Math.max(1024, Math.floor(0.05 * Math.max(0, window - reserve)));
+  const warnOnce = (set, sessionId, msg) => {
+    if (set.has(sessionId)) return;
+    set.add(sessionId);
+    if (set.size > 500) set.delete(set.values().next().value);
+    log.warn(msg);
+  };
+
+  // Tail and summary sizes for one compaction. When the history room (limit minus the fixed overhead) is small,
+  // at most half of it, so the compacted prompt lands well below the limit and the session has room to grow; the
+  // tail gets up to 60% of that. Large rooms, or unknown window or overhead: the configured values, unchanged.
+  // Only windows whose usable part (window - reserve) is at most SMALL_WINDOW are sized automatically; larger
+  // ones always keep the configured values, whatever the overhead readings say.
+  const SMALL_ROOM = 65536;
+  const SMALL_WINDOW = 131072;
+  function compactionSizes(sessionId, agentId, overhead) {
+    const s = settingsFor(cfg, agentId);
+    const ctx = sessionCtx.get(sessionId);
+    const small = cfg.autoSizeSmallWindows === true && ctx && ctx.window - ctx.reserve <= SMALL_WINDOW;
+    const room = small && Number.isFinite(overhead) && overhead >= 0 ? Math.max(0, ctx.limit - overhead) : Infinity;
+    if (!(room < SMALL_ROOM)) {
+      return { keep: s.keepRecentTokens, cap: s.summaryMaxTokens, scaled: false };
+    }
+    const target = Math.floor(room * 0.5);
+    const keep = Math.min(s.keepRecentTokens, Math.floor(target * 0.6));
+    const roomCap = Math.max(300, target - keep);
+    const cap = s.summaryMaxTokens > 0 ? Math.min(s.summaryMaxTokens, roomCap) : roomCap;
+    return { keep, cap, scaled: true, room, target, limit: ctx.limit, window: ctx.window, reserve: ctx.reserve };
+  }
   const remember = (m, k, v) => {
     m.delete(k);
     m.set(k, v);
@@ -635,9 +710,10 @@ export function createCompact321Engine({
   };
 
   function wantsCompaction(params) {
-    const share = cfg.requestCompactionAt;
     const b = params?.budget;
     const sessionId = params?.sessionId;
+    const agentId = extractAgentId(params?.sessionKey);
+    const share = settingsFor(cfg, agentId).requestCompactionAt;
     if (!share || !sessionId || !b || b.compactionDeclined === true) return false;
     const window = Number(b.contextWindowTokens);
     const reserve = Number(b.reserveTokens) || 0;
@@ -645,15 +721,43 @@ export function createCompact321Engine({
     if (!Number.isFinite(window) || window <= 0 || !Number.isFinite(tokens)) return false;
     lastPromptTokens.set(sessionId, tokens);
     if (lastPromptTokens.size > 500) lastPromptTokens.delete(lastPromptTokens.keys().next().value);
+    // the host's own budget for the assembled history (usable window, calibrated on the last request, minus its
+    // estimate of system prompt, tools and pending messages); logged only
+    const hostBudget = Number(params?.tokenBudget);
+    if (Number.isFinite(hostBudget) && hostBudget > 0) remember(hostHistoryBudget, sessionId, Math.floor(hostBudget));
+    else hostHistoryBudget.delete(sessionId);
     const est = lastEstimate.get(sessionId);
     if (b.source === "provider_context_usage" && Number.isFinite(est) && est > 0 && tokens > est) {
       remember(promptOverhead, sessionId, Math.round(tokens - est));
+      addOverheadSample(sessionId, Math.round(tokens - est));
     }
     const limit = Math.floor((window - reserve) * share);
+    remember(sessionCtx, sessionId, { window, reserve, limit, agentId });
+    const overhead = sizingOverhead(sessionId, window, reserve);
+    if (cfg.autoSizeSmallWindows === true && Number.isFinite(overhead) && overhead > 0.7 * (window - reserve)) {
+      warnOnce(warnedOverhead, sessionId,
+        `overhead takes most of the window session=${sessionId} agent=${agentId ?? "?"} overhead=${overhead} ` +
+          `window=${window} reserve=${reserve}: little room is left for history, so compaction runs often; ` +
+            `shorten the system prompt or tools, or use a larger window`);
+    }
     const after = budgetCompactedAt.get(sessionId);
     if (after !== undefined) {
       if (tokens >= after) return false;
       budgetCompactedAt.delete(sessionId);
+      // first prompt after the compaction: still at or above the limit means the room is too small to fix by
+      // compacting again now; wait for the history to grow
+      if (tokens >= limit) {
+        remember(settledAt, sessionId, tokens);
+        warnOnce(warnedNoRoom, sessionId,
+          `overhead leaves no room session=${sessionId} agent=${agentId ?? "?"} prompt_after=${tokens} limit=${limit} ` +
+            `overhead=${overhead ?? "?"}: no new compaction request until the prompt grows by ${growthStep(window, reserve)}`);
+      }
+    }
+    const settled = settledAt.get(sessionId);
+    if (settled !== undefined) {
+      if (tokens < limit) settledAt.delete(sessionId);
+      else if (tokens < settled + growthStep(window, reserve)) return false;
+      else settledAt.delete(sessionId);
     }
     const want = tokens >= limit;
     if (want !== requestingNow.has(sessionId)) {
@@ -663,7 +767,8 @@ export function createCompact321Engine({
           `requesting compaction session=${sessionId} sessionKey=${params?.sessionKey ?? "none"} ` +
             `promptTokens=${tokens} limit=${limit} ` +
             `window=${window} reserve=${reserve} source=${b.source ?? "?"}` +
-            (promptOverhead.has(sessionId) ? ` overhead=${promptOverhead.get(sessionId)}` : ""),
+            (promptOverhead.has(sessionId) ? ` overhead=${promptOverhead.get(sessionId)}` : "") +
+            (hostHistoryBudget.has(sessionId) ? ` host_history_budget=${hostHistoryBudget.get(sessionId)}` : ""),
         );
       } else {
         requestingNow.delete(sessionId);
@@ -676,7 +781,7 @@ export function createCompact321Engine({
     info: {
       id: "compact-321",
       name: "3-2-1 Compact Context Engine",
-      version: "2.3.2",
+      version: "2.4.5",
       ownsCompaction: true,
       transcriptSemantics: {
         currentTurnFence: "before-current-turn-entry-v1",
@@ -725,7 +830,9 @@ export function createCompact321Engine({
       const res = await engine.assembleView(params);
       if (!isAgentManaged(params?.sessionKey, undefined, params?.sessionId)) return res;
       const want = wantsCompaction(params);
-      if (params?.sessionId && Number.isFinite(res?.estimatedTokens) && res.estimatedTokens > 0) {
+      if (params?.sessionId && res && roughViews.has(res)) {
+        lastEstimate.delete(params.sessionId);
+      } else if (params?.sessionId && Number.isFinite(res?.estimatedTokens) && res.estimatedTokens > 0) {
         remember(lastEstimate, params.sessionId, res.estimatedTokens);
       }
       return want ? { ...res, requestCompaction: true } : res;
@@ -753,11 +860,13 @@ export function createCompact321Engine({
           `assemble passthrough (already compacted view) session=${sessionId} ` +
             `messages=${standardMessages.length} total=${fullMessages.length} estimatedTokens=${estimatedTokens}`,
         );
-        return {
+        const view = {
           messages: fullMessages,
           estimatedTokens,
           ...(hasRecallTool ? { systemPromptAddition: RECALL_SYSTEM_PROMPT_ADDITION } : {}),
         };
+        roughViews.add(view);
+        return view;
       }
 
       try {
@@ -1047,7 +1156,9 @@ export function createCompact321Engine({
         abortSignal,
       } = params;
 
-      if (params?.reason === "budget" && sessionId) {
+      // any compaction, also one the host starts for an overflow: the host's next count is still the
+      // pre-compaction one and must not look like a new request
+      if (sessionId) {
         requestingNow.delete(sessionId);
         const seen = lastPromptTokens.get(sessionId);
         const t = Number(currentTokenCount);
@@ -1159,15 +1270,28 @@ export function createCompact321Engine({
           ? Math.floor(currentTokenCount)
           : estimateTokensRough(compactMessages);
 
+      // the part of the prompt the plugin does not see (system prompt, tools): the robust reading (lowest recent
+      // one), or none; no estimate from currentTokenCount, which carries the same mid-turn mismatch
+      const ctxForSizing = sessionCtx.get(sessionId);
+      const overhead = ctxForSizing ? sizingOverhead(sessionId, ctxForSizing.window, ctxForSizing.reserve) : undefined;
+      const compactAgent = extractAgentId(sessionKey, agentId);
+      const sizes = compactionSizes(sessionId, compactAgent, overhead);
+      if (sizes.scaled) {
+        log.info(
+          `room session=${sessionId} agent=${compactAgent ?? "?"} window=${sizes.window} reserve=${sizes.reserve} ` +
+            `limit=${sizes.limit} overhead=${overhead} history_room=${sizes.room} keep=${sizes.keep} summary_cap=${sizes.cap}`,
+        );
+      }
+
       const compactT0 = Date.now();
       try {
         const res = await client.compact(
           {
             session: sessionId,
             messages: compactMessages,
-            keep_recent_tokens: cfg.keepRecentTokens,
+            keep_recent_tokens: sizes.keep,
             focus: cfg.focus,
-            ...(cfg.summaryMaxTokens > 0 ? { summary_budget_tokens: cfg.summaryMaxTokens } : {}),
+            ...(sizes.cap > 0 ? { summary_budget_tokens: sizes.cap } : {}),
             ...(force === true ? { force: true } : {}),
           },
           { timeoutMs: cfg.compactTimeoutMs, signal: abortSignal },
@@ -1184,6 +1308,8 @@ export function createCompact321Engine({
             `POST /compact 200 session=${sessionId} compacted=false ` +
               `messages=${compactMessages.length} force=${force === true} reason=too_little_history`,
           );
+          // nothing was compacted, so the prompt will not shrink: do not wait for it to (that would block requests)
+          budgetCompactedAt.delete(sessionId);
           if (inFlightActive) {
             log.info(
               `inflight used=${inflightMessages.length} tokens=${inflightTokens} ` +
@@ -1230,8 +1356,19 @@ export function createCompact321Engine({
             `tokensBefore=${tokensBefore} tokensAfter=${tokensAfter} force=${force === true}`,
         );
         log.info(compactStatsLine(sessionId, sessionKey, Date.now() - compactT0, compactMessages.length, res.stats, {
-          summaryCap: cfg.summaryMaxTokens, overhead: promptOverhead.get(sessionId), tokensAfter,
+          summaryCap: sizes.cap, overhead: promptOverhead.get(sessionId), tokensAfter,
+          sizingOverhead: sizes.scaled && Number.isFinite(overhead) ? overhead : undefined,
+          hostBudget: hostHistoryBudget.get(sessionId),
         }));
+        const ctxNow = sessionCtx.get(sessionId);
+        if (sizes.scaled && ctxNow && Number.isFinite(overhead) && overhead + tokensAfter >= ctxNow.limit) {
+          // the compacted prompt is still over the limit: do not ask again until the history has grown
+          remember(settledAt, sessionId, overhead + tokensAfter);
+          warnOnce(warnedNoRoom, sessionId,
+            `overhead leaves no room session=${sessionId} agent=${compactAgent ?? "?"} overhead=${overhead} ` +
+              `limit=${ctxNow.limit} prompt_after_est=${overhead + tokensAfter}: no new compaction request until the ` +
+              `prompt grows by ${growthStep(ctxNow.window, ctxNow.reserve)}`);
+        }
         if (inFlightActive) {
           const inInflight = inflightMessages.length > 0 && res.boundary >= cachedMessages.length;
           log.info(
@@ -1266,6 +1403,7 @@ export function createCompact321Engine({
           throw err;
         }
         log.warn(`POST /compact failed session=${sessionId}: ${err?.message ?? err}`);
+        budgetCompactedAt.delete(sessionId);
         await runCompactProbe({
           sessionId,
           params,

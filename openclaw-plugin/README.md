@@ -65,6 +65,22 @@ Add `recall_turns` to each served agent's tool allowlist, then restart the gatew
 | `stateDir` | | folder for those files; default `$OPENCLAW_STATE_DIR/compact-321-state` |
 | `compactInternalRuns` | true | memory-flush and dreaming runs get the compacted view of the session they belong to |
 | `maxSessions` / `maxMemoryMB` | 64 / 512 | bound on sessions held in memory |
+| `autoSizeSmallWindows` | `false` | experimental; see "Small context windows" |
+| `agentOverrides` | none | per-agent `keepRecentTokens`, `requestCompactionAt` and `summaryMaxTokens`, e.g. `{"content-creator": {"keepRecentTokens": 2000}}` |
+
+**Small context windows.** On a small window most of the prompt can be the fixed system prompt and tool
+definitions, and a compaction sized for a large window (8,000 recent tokens, no summary cap) may leave the
+prompt above the limit. Set smaller values for that agent with `agentOverrides`, for example
+`{"my-agent": {"keepRecentTokens": 2000, "summaryMaxTokens": 1200}}`. If a compaction still leaves the
+prompt at or above the limit, the plugin logs one warning and does not ask again until the prompt has grown
+(by 5% of the usable window, at least 1,024 tokens), so it never compacts in a loop.
+`autoSizeSmallWindows` (experimental, off) sizes compactions from an inferred prompt overhead; the
+inference can be far off in tool-heavy sessions.
+
+**When compaction runs.** OpenClaw acts on the plugin's request between tool calls inside a turn. A turn
+with no tool calls is not compacted on request: the prompt can grow past `requestCompactionAt` until
+OpenClaw finds that the next request no longer fits the window, and then it calls the plugin to compact
+before sending. Nothing is lost either way.
 
 `sidecarUrl`, `token` and `tokenEnvVar` are for the optional HTTP server mode of the Python package
 (`compact321-server`); leave them unset to run everything inside OpenClaw.

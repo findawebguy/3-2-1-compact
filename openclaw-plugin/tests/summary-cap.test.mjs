@@ -89,6 +89,11 @@ test("sidecar client sends summary_budget_tokens only when set", async () => {
   assert.equal(bodies[1].summary_budget_tokens, 12000);
 });
 
+test("compact-stats: sizing_overhead and prompt_after_est_sizing next to the last reading", () => {
+  const line = compactStatsLine("s", "k", 5, 10, {}, { overhead: 23111, sizingOverhead: 16258, tokensAfter: 5799 });
+  assert.match(line, / prompt_overhead=23111 prompt_after_est=28910 sizing_overhead=16258 prompt_after_est_sizing=22057$/);
+});
+
 test("compact-stats: summary_cap, prompt_overhead and prompt_after_est only when known", () => {
   const st = { turns: 10, compacted_turns: 6, kept: 3, summary_tokens: 900 };
   const plain = compactStatsLine("s", "k", 5, 40, st);
