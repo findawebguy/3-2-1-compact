@@ -1,6 +1,7 @@
 import { messagesFingerprint, looseFingerprint } from "./state-store.js";
 import { extractAgentId, isInternalSystemSession, settingsFor } from "./config.js";
 import { isExcludedTranscriptArtifact } from "./transcript.js";
+import { createActiveTurns, estimateView } from "./active-turn.js";
 
 const MAX_CACHED_SESSIONS = 64;
 const MAX_COMMITTED_KEYS = 512;
@@ -585,8 +586,8 @@ export function createCompact321Engine({
       });
   }
 
-  // Map<sessionId, promptTokens when a budget compaction ran>: no new request until the prompt has shrunk,
-  // so a request is not repeated while the host still reports the pre-compaction size.
+  // Map<sessionId, promptTokens when a compaction ran>, until the first count after it: that count may still be
+  // the pre-compaction size, so it does not start a new request.
   const budgetCompactedAt = new Map();
   const requestingNow = new Set();
   const lastPromptTokens = new Map();
@@ -740,24 +741,31 @@ export function createCompact321Engine({
           `window=${window} reserve=${reserve}: little room is left for history, so compaction runs often; ` +
             `shorten the system prompt or tools, or use a larger window`);
     }
+    // After a compaction the first count may still be the pre-compaction one, so it never starts a request; it is
+    // only the starting point. A count under the limit ends the wait; otherwise the wait follows the lowest count
+    // seen and ends once the prompt has grown by growthStep past it, whatever the size before the compaction was.
     const after = budgetCompactedAt.get(sessionId);
-    if (after !== undefined) {
-      if (tokens >= after) return false;
+    let settled = settledAt.get(sessionId);
+    const first = after !== undefined;
+    if (first) {
       budgetCompactedAt.delete(sessionId);
-      // first prompt after the compaction: still at or above the limit means the room is too small to fix by
-      // compacting again now; wait for the history to grow
-      if (tokens >= limit) {
-        remember(settledAt, sessionId, tokens);
-        warnOnce(warnedNoRoom, sessionId,
-          `overhead leaves no room session=${sessionId} agent=${agentId ?? "?"} prompt_after=${tokens} limit=${limit} ` +
-            `overhead=${overhead ?? "?"}: no new compaction request until the prompt grows by ${growthStep(window, reserve)}`);
-      }
+      settled = tokens;
     }
-    const settled = settledAt.get(sessionId);
     if (settled !== undefined) {
-      if (tokens < limit) settledAt.delete(sessionId);
-      else if (tokens < settled + growthStep(window, reserve)) return false;
-      else settledAt.delete(sessionId);
+      if (tokens < limit) {
+        settledAt.delete(sessionId);
+      } else if (tokens < settled + growthStep(window, reserve)) {
+        remember(settledAt, sessionId, Math.min(settled, tokens));
+        // a first count at or above the old size may be the stale one: no warning about it
+        if (!first || tokens < after) {
+          warnOnce(warnedNoRoom, sessionId,
+            `overhead leaves no room session=${sessionId} agent=${agentId ?? "?"} prompt_after=${tokens} limit=${limit} ` +
+              `overhead=${overhead ?? "?"}: no new compaction request until the prompt grows by ${growthStep(window, reserve)}`);
+        }
+        return false;
+      } else {
+        settledAt.delete(sessionId);
+      }
     }
     const want = tokens >= limit;
     if (want !== requestingNow.has(sessionId)) {
@@ -777,12 +785,88 @@ export function createCompact321Engine({
     return want;
   }
 
+  // The running turn, which OpenClaw 2026.12.25+ hands to assemble() after the history (activeTurnProjection).
+  const turns = createActiveTurns();
+  // A mid-turn compaction asked for by the plugin costs a notes run and a restart of the attempt, so older history
+  // is compacted that way only when that frees at least this share of the usable window; otherwise the running
+  // turn's own results are shortened in place.
+  const HISTORY_WORTH = 0.1;
+
+  // history: what the host sent before the turn; view: what goes out for it; active: the running turn as sent.
+  // Returns the turn to send, and the prompt size after shortening when something was shortened now.
+  function projectTurn(params, view, active) {
+    const { sessionId, budget } = params;
+    const state = turns.peek(sessionId);
+    const s = settingsFor(cfg, extractAgentId(params.sessionKey));
+    let out = turns.apply(sessionId, active).map((m) =>
+      // the host accepts only block lists as tool result content
+      m?.role === "toolResult" && typeof m.content === "string" ? { ...m, content: [{ type: "text", text: m.content }] } : m);
+    const histEst = estimateView(view);
+    const tokens = turns.measure(sessionId, [...view, ...out], histEst, budget);
+    state.tokens = tokens;
+    state.active = active;
+    const window = Number(budget.contextWindowTokens);
+    const usable = window - (Number(budget.reserveTokens) || 0);
+    const pending = state.pending;
+    state.pending = null;
+    let after = null;
+    if (Number.isFinite(window) && usable > 0) {
+      const limit = s.requestCompactionAt ? Math.floor(usable * s.requestCompactionAt) : usable;
+      const target = turns.target(limit);
+      const tail = isAlreadyAssembled(view, sessionCache.get(sessionId)) ? estimateView(view.slice(1)) : histEst;
+      const historyFirst = s.requestCompactionAt > 0 && budget.compactionDeclined !== true &&
+        tail * state.scale - s.keepRecentTokens >= HISTORY_WORTH * usable;
+      const reason = pending && tokens > target ? "refused"
+        : tokens >= usable ? "window"
+          : tokens >= limit && !historyFirst ? "limit" : null;
+      if (reason) {
+        const need = tokens - target;
+        const hard = reason !== "limit";
+        let plan = turns.plan(sessionId, out, { need, keep: s.keepRecentTokens });
+        if (hard && tokens - plan.saved >= limit) plan = turns.plan(sessionId, out, { need, keep: 0, hard: true });
+        // small savings are not worth a re-read of the chat while there is still room
+        if (plan.picks.length && (hard || plan.saved >= growthStep(window, window - usable))) {
+          const tools = params.availableTools;
+          const canRecall = tools instanceof Set ? tools.has("recall_turns") : Array.isArray(tools) && tools.includes("recall_turns");
+          turns.shorten(sessionId, sessionCache.get(sessionId)?.messages ?? [], active, plan.picks, canRecall);
+          out = turns.apply(sessionId, out);
+          after = Math.max(0, tokens - plan.saved);
+          log.info(
+            `active-turn shortened session=${sessionId} sessionKey=${params.sessionKey ?? "none"} reason=${reason} ` +
+              `results=${plan.picks.length}/${active.filter((m) => m?.role === "toolResult").length} tokens=${tokens} ` +
+              `after_est=${after} limit=${limit} target=${target} scale=${state.scale.toFixed(2)}`,
+          );
+        } else {
+          log.info(
+            `active-turn nothing to shorten session=${sessionId} reason=${reason} tokens=${tokens} limit=${limit} ` +
+              `possible=${plan.saved}`,
+          );
+        }
+      }
+    }
+    if (state.recallStale) {
+      // recall_turns has to find the full results while the turn is still running
+      state.recallStale = false;
+      triggerBackgroundEmbed(sessionId, sessionMessages(sessionId), "active-turn");
+    }
+    return { messages: out, after };
+  }
+
+  // the session's full messages: the history before the turn and, while results of it are shortened, the turn
+  function sessionMessages(sessionId) {
+    const cached = sessionCache.get(sessionId)?.messages;
+    const state = turns.peek(sessionId);
+    if (!state?.active || !state.short.size) return cached;
+    return [...(cached ?? []), ...extractStandardMessages(state.active).standardMessages];
+  }
+
   const engine = {
     info: {
       id: "compact-321",
       name: "3-2-1 Compact Context Engine",
-      version: "2.4.5",
+      version: "2.5.0",
       ownsCompaction: true,
+      activeTurnProjection: "tool-results",
       transcriptSemantics: {
         currentTurnFence: "before-current-turn-entry-v1",
         turnAdvancementIdempotency: "atomic-idempotent-v1",
@@ -790,7 +874,7 @@ export function createCompact321Engine({
     },
 
     getCachedMessages(sessionId) {
-      return sessionCache.get(sessionId)?.messages;
+      return sessionMessages(sessionId);
     },
 
     async ingest({ sessionId, sessionKey, message }) {
@@ -827,15 +911,37 @@ export function createCompact321Engine({
     },
 
     async assemble(params) {
-      const res = await engine.assembleView(params);
-      if (!isAgentManaged(params?.sessionKey, undefined, params?.sessionId)) return res;
-      const want = wantsCompaction(params);
-      if (params?.sessionId && res && roughViews.has(res)) {
-        lastEstimate.delete(params.sessionId);
-      } else if (params?.sessionId && Number.isFinite(res?.estimatedTokens) && res.estimatedTokens > 0) {
-        remember(lastEstimate, params.sessionId, res.estimatedTokens);
+      const { sessionId, sessionKey } = params ?? {};
+      if (!isAgentManaged(sessionKey, undefined, sessionId)) {
+        const res = await engine.assembleView(params);
+        if (!isInternalSystemSession(sessionKey, sessionId) || !agentAllowed(sessionKey)) return res;
+        const messages = turns.applyForAgent(extractAgentId(sessionKey), res.messages);
+        return messages === res.messages ? res : { ...res, messages };
       }
-      return want ? { ...res, requestCompaction: true } : res;
+      const all = Array.isArray(params.messages) ? params.messages : [];
+      // Only a mid-turn call carries a budget, and only a durable turn (which also passes the prompt) is
+      // delimited by the host; anything else is history as before.
+      const midTurn = Boolean(sessionId && params.budget && params.prompt !== undefined);
+      if (sessionId && !params.budget) turns.turnStart(sessionId, extractAgentId(sessionKey), all);
+      const start = midTurn ? turns.startOf(sessionId, all) : all.length;
+      const history = start < all.length ? all.slice(0, start) : params.messages;
+      const full = Array.isArray(history) ? turns.restore(sessionId, history) : history;
+      const res = await engine.assembleView(full === params.messages ? params : { ...params, messages: full });
+      const view = turns.apply(sessionId, res.messages);
+      const turn = start < all.length ? projectTurn(params, view, all.slice(start)) : null;
+
+      const want = wantsCompaction(turn?.after != null
+        ? { ...params, budget: { ...params.budget, promptTokens: turn.after, source: "active_turn_shortened" } }
+        : params);
+      if (sessionId && res && roughViews.has(res)) {
+        lastEstimate.delete(sessionId);
+      } else if (sessionId && Number.isFinite(res?.estimatedTokens) && res.estimatedTokens > 0) {
+        remember(lastEstimate, sessionId, res.estimatedTokens);
+      }
+      const out = turn
+        ? { ...res, messages: [...view, ...turn.messages], estimatedTokens: Math.round(estimateView([...view, ...turn.messages])) }
+        : view === res.messages ? res : { ...res, messages: view, estimatedTokens: Math.round(estimateView(view)) };
+      return want ? { ...out, requestCompaction: true } : out;
     },
 
     async assembleView(params) {
@@ -1125,6 +1231,7 @@ export function createCompact321Engine({
 
       fullMessages = extractStandardMessages(fullMessages).standardMessages;
 
+      turns.turnEnd(sessionId, fullMessages.slice(cached?.lastSummaryBoundary ?? 0));
       if (fullMessages.length > 0) {
         setCachedSession(sessionId, {
           messages: fullMessages,
@@ -1173,7 +1280,43 @@ export function createCompact321Engine({
         return { ok: true, compacted: false, reason: "agent not managed by compact-321" };
       }
 
+      // A compaction inside a run whose turn the host keeps out of the history: the summary may cover the history
+      // only (a cut inside the turn would be dropped on the next assemble), the turn's results are shortened there.
+      const running = params.reason === "budget" || params.reason === "overflow" ? turns.peek(sessionId) : undefined;
+      const activeTurn = running?.active ?? null;
+      let canShorten = false;
+      if (activeTurn) {
+        canShorten = turns.plan(sessionId, activeTurn, { need: 1, keep: 0, hard: true }).picks.length > 0;
+        running.recallStale = running.short.size > 0; // the core is about to see the history alone
+        if (canShorten && params.reason === "overflow") {
+          const t = Math.max(Number(currentTokenCount) || 0, running.tokens || 0);
+          running.pending = { tokens: t, est: running.estAll };
+        }
+      }
+      const shortenOnly = () => {
+        if (!canShorten) return { ok: true, compacted: false, reason: "nothing left to compact in this turn" };
+        const t = Math.max(Number(currentTokenCount) || 0, running.tokens || 0);
+        running.pending = { tokens: t, est: running.estAll };
+        const limit = sessionCtx.get(sessionId)?.limit;
+        const tokensAfter = Number.isFinite(limit) ? Math.min(t, turns.target(limit)) : t;
+        log.info(`compact session=${sessionId} history=nothing_to_compact active_turn=shorten_next tokens=${t}`);
+        return {
+          ok: true,
+          compacted: true,
+          result: {
+            summary: "Older tool results of the running turn are shortened; no history was summarised.",
+            tokensBefore: t,
+            tokensAfter,
+            details: { activeTurn: true },
+          },
+        };
+      };
+
       const cached = sessionCache.get(sessionId);
+      if (activeTurn && !(cached?.messages?.length > 0)) {
+        budgetCompactedAt.delete(sessionId);
+        return shortenOnly();
+      }
       const probeCachedMessages = Array.isArray(cached?.messages) ? cached.messages.slice() : [];
       const probeCachedFromAssemble = Boolean(cached?.fromAssemble);
       let fullMessages;
@@ -1221,7 +1364,7 @@ export function createCompact321Engine({
       let inflightTokens = 0;
       let inflightReadMs = 0;
       const inFlightActive =
-        cfg.compactInFlight === true && fromAssemble && typeof readFullTranscript === "function";
+        cfg.compactInFlight === true && !activeTurn && fromAssemble && typeof readFullTranscript === "function";
 
       if (inFlightActive) {
         const readStart = performance.now();
@@ -1316,6 +1459,7 @@ export function createCompact321Engine({
                 `cached=${cachedMessages.length} boundary=0 in_inflight=false read_ms=${inflightReadMs}`,
             );
           }
+          if (activeTurn) return shortenOnly();
           await runCompactProbe({
             sessionId,
             params,
@@ -1378,12 +1522,14 @@ export function createCompact321Engine({
           );
         }
 
-        await runCompactProbe({
-          sessionId,
-          params,
-          cachedMessages: probeCachedMessages,
-          cachedFromAssemble: probeCachedFromAssemble,
-        });
+        if (!activeTurn) {
+          await runCompactProbe({
+            sessionId,
+            params,
+            cachedMessages: probeCachedMessages,
+            cachedFromAssemble: probeCachedFromAssemble,
+          });
+        }
 
         return {
           ok: true,

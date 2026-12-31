@@ -2,7 +2,7 @@
   "id": "compact-321",
   "name": "3-2-1 Compact Context Engine",
   "description": "Owns session compaction with 3-2-1-compact (embeddinggemma-2 + trained turn head, in-process; no service needed) and exposes the recall_turns tool.",
-  "version": "2.4.5",
+  "version": "2.5.0",
   "kind": "context-engine",
   "contextEngineIds": [
     "compact-321"

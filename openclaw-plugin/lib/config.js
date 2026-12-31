@@ -163,6 +163,12 @@ export function extractAgentId(sessionKey, explicitAgentId) {
   return undefined;
 }
 
+/** Whether the agent of an agent folder (".../agents/<id>/agent") is served; true when the folder says nothing. */
+export function servesAgentDir(cfg, agentDir) {
+  const id = typeof agentDir === "string" ? /[\\/]agents[\\/]([^\\/]+)[\\/]agent[\\/]?$/.exec(agentDir)?.[1] : undefined;
+  return !cfg.agents || !id || cfg.agents.has(id);
+}
+
 /**
  * Returns true for OpenClaw ephemeral internal/system sessions (such as preflight
  * memory_flush runs or dreaming narratives) that should pass through untouched.

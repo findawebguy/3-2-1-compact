@@ -2,7 +2,7 @@ import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 import { delegateCompactionToRuntime } from "openclaw/plugin-sdk/core";
 import { readSessionTranscriptVisibleMessageDelta } from "openclaw/plugin-sdk/context-engine-transcript-runtime";
 import { readSessionTranscriptEvents } from "openclaw/plugin-sdk/session-transcript-runtime";
-import { resolveConfig, safeUrl } from "./lib/config.js";
+import { resolveConfig, safeUrl, servesAgentDir } from "./lib/config.js";
 import { createSidecarClient } from "./lib/client.js";
 import { createLocalClient } from "./lib/local-client.js";
 import { createCompact321Engine } from "./lib/engine.js";
@@ -45,7 +45,12 @@ export default definePluginEntry({
       logger: api?.logger,
     });
 
-    api.registerContextEngine("compact-321", () => engine);
+    // Agents this plugin does not serve keep OpenClaw's own handling of the running turn: the host drops it for
+    // every engine that declares activeTurnProjection.
+    const { activeTurnProjection: _unused, ...plainInfo } = engine.info;
+    const plainEngine = { ...engine, info: plainInfo };
+    api.registerContextEngine("compact-321", (ctx) =>
+      (servesAgentDir(cfg, ctx?.agentDir) ? engine : plainEngine));
     api.registerTool(
       createRecallToolFactory({
         cfg,

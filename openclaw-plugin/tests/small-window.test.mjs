@@ -288,3 +288,36 @@ test("a host overflow compaction: the stale pre-compaction count is not a new re
   const grown = await env.engine.assemble({ ...base, messages, budget: budget(22500) });
   assert.equal(grown.requestCompaction, true);
 });
+
+// One compacted session on a small window, then the host's counts after the compaction.
+async function afterCompaction(sessionId, before) {
+  const env = await setup({ autoSizeSmallWindows: false, agents: ["small-agent"] });
+  const base = { sessionId, sessionKey: "agent:small-agent:main" };
+  const messages = [];
+  for (let i = 0; i < 12; i++) messages.push(...turn(i));
+  env.setTranscript(messages);
+  await env.engine.assemble({ ...base, messages });
+  const ask = async (promptTokens) => (await env.engine.assemble({ ...base, messages,
+    budget: { contextWindowTokens: 32768, reserveTokens: 8192, promptTokens, source: "provider_context_usage" } })).requestCompaction;
+  assert.equal(await ask(before), true);
+  const res = await env.engine.compact({ ...base, reason: "budget", currentTokenCount: before, force: true });
+  assert.equal(res.compacted, true);
+  return { env, ask };
+}
+
+test("a prompt that stays above its pre-compaction size is asked about again after it has grown", { skip: !HEAD && "no head file" }, async () => {
+  const { env, ask } = await afterCompaction("above-1", 22203);
+  assert.equal(await ask(22514), undefined, "first count after the compaction");
+  assert.equal(await ask(23000), undefined, "grown by less than the step");
+  assert.ok(env.lines.some((l) => /overhead leaves no room session=above-1 /.test(l)));
+  assert.equal(await ask(23742), true, "grown by the step (1,228) past 22,514");
+});
+
+test("a stale first count does not hold up later requests", { skip: !HEAD && "no head file" }, async () => {
+  const { env, ask } = await afterCompaction("stale-first", 28160);
+  assert.equal(await ask(31500), undefined, "still the old size plus new tool results");
+  assert.ok(!env.lines.some((l) => l.includes("overhead leaves no room")), "no warning from a count that may be stale");
+  assert.equal(await ask(26423), undefined, "the real size: the wait follows it down");
+  assert.equal(await ask(27600), undefined);
+  assert.equal(await ask(27651), true, "grown by the step past 26,423");
+});

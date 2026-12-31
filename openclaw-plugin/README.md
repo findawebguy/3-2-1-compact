@@ -82,6 +82,19 @@ with no tool calls is not compacted on request: the prompt can grow past `reques
 OpenClaw finds that the next request no longer fits the window, and then it calls the plugin to compact
 before sending. Nothing is lost either way.
 
+**Long turns.** On OpenClaw 2026.12.25 or later the running turn can be shortened too. When the older history is not
+worth compacting, the oldest tool results of the turn are cut to a short excerpt with a note, in one round, and stay
+that way; the newest stay complete. `recall_turns` returns the full text (up to 20,000 characters). Pictures in
+shortened results are dropped and cannot be recalled. After a gateway restart the full results are sent again until the
+next compaction.
+
+**Memory flush.** Before a compaction OpenClaw can run a silent turn that saves notes to memory, and on a large
+session with a local model that turn can take minutes. OpenClaw also runs it early, after a reply, once the prompt
+is within `agents.defaults.compaction.memoryFlush.softThresholdTokens` (default 4,000) of the end of the usable
+window. This plugin asks for compaction at 90% of the usable window, which on large windows comes before that
+point, so the flush runs while you wait. A larger `softThresholdTokens` (more than 10% of the usable window, for
+example 30000 on a 160k window) lets it run after a reply instead. The setting applies to all agents.
+
 `sidecarUrl`, `token` and `tokenEnvVar` are for the optional HTTP server mode of the Python package
 (`compact321-server`); leave them unset to run everything inside OpenClaw.
 
